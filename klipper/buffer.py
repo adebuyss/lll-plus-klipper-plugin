@@ -463,7 +463,6 @@ class Buffer:
         # driver via the enable pin.
         if self._mcu_tmc is not None:
             self._vactual_maybe_running = True
-            self._stop_recovery_vactual()
         # Undo the auto-sync that [extruder_stepper]'s handle_connect
         # performed at klippy:connect.  The buffer stepper should not
         # follow the extruder until the user enables the buffer.
@@ -510,7 +509,17 @@ class Buffer:
                     % (self.short_name, ", ".join(unbound)))
         except Exception:
             pass
-        # Start control timer
+        # Klipper disallows reactor pauses during klippy:ready, but TMC
+        # UART commands wait for an MCU reply.
+        self.reactor.register_callback(self._start_buffer_control)
+
+    def _start_buffer_control(self, eventtime):
+        if self.printer.is_shutdown():
+            return
+        if self._mcu_tmc is not None:
+            self._stop_recovery_vactual()
+        if self.printer.is_shutdown():
+            return
         self._control_timer = self.reactor.register_timer(
             self._control_timer_cb, self.reactor.monotonic() + 1.0)
         logging.info("buffer[%s]: ready (base_rd=%.4f)"
@@ -533,9 +542,7 @@ class Buffer:
         except Exception:
             pass
         try:
-            self.gcode.run_script(
-                "SET_STEPPER_ENABLE STEPPER=%s ENABLE=0"
-                % self.stepper_name)
+            self._drop_stepper_enable()
         except Exception:
             pass
         self._unsync("shutdown")
@@ -628,7 +635,7 @@ class Buffer:
 
         _handle_shutdown deliberately does NOT route through here: it
         runs on klippy:disconnect where the reactor may never drain
-        another callback, so it issues its own direct run_script.
+        another callback, so it disables the driver directly.
 
         One-shot per failure episode (_driver_disable_requested): the
         first requester wins; repeats are dropped so the error unwind
@@ -646,11 +653,14 @@ class Buffer:
             "connection is healthy." % (self.short_name, reason))
         self.reactor.register_callback(self._do_disable_stepper_driver)
 
+    def _drop_stepper_enable(self):
+        stepper_enable = self.printer.lookup_object("stepper_enable")
+        stepper_enable.set_motors_enable(
+            ["extruder_stepper %s" % self.stepper_name], False)
+
     def _do_disable_stepper_driver(self, eventtime):
         try:
-            self.gcode.run_script(
-                "SET_STEPPER_ENABLE STEPPER=%s ENABLE=0"
-                % self.stepper_name)
+            self._drop_stepper_enable()
         except Exception as e:
             logging.error(
                 "buffer[%s]: enable-pin fallback FAILED (%s) — motor may "
